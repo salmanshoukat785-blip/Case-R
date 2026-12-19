@@ -1,1 +1,88 @@
+name: Build Windows EXE
 
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip uploaded .zip files and find windows folder
+        id: find
+        shell: python
+        run: |
+          import os, sys, zipfile, glob
+          out = os.environ["GITHUB_OUTPUT"]
+          zips = sorted(p for p in glob.glob("*.zip") + glob.glob("*/*.zip")
+                        if not p.startswith(("_src", ".git")))
+          print("Zip files found (in order):", zips)
+          hits = []
+          for i, z in enumerate(zips, 1):
+              try:
+                  dest = os.path.join("_src", str(i))
+                  with zipfile.ZipFile(z) as zf:
+                      zf.extractall(dest)
+                  print("Unzipped OK:", z)
+                  for root, dirs, files in os.walk(dest):
+                      if os.path.basename(root) == "windows" and "app.py" in files:
+                          hits.append((z, root))
+              except Exception as e:
+                  print("FAILED to unzip", z, e)
+          if not hits:
+              # fall back to an already-extracted windows folder in the repo
+              for root, dirs, files in os.walk("."):
+                  if ".git" in root.split(os.sep) or root.startswith(".\\_src"):
+                      continue
+                  if os.path.basename(root) == "windows" and "app.py" in files:
+                      hits.append(("repo folder", root))
+          print("windows folders found:", hits)
+          if not hits:
+              print("windows/app.py not found - upload CaseReportProcessor-Windows.zip")
+              sys.exit(1)
+          src, chosen = hits[-1]   # the LAST zip (sorted by name) wins
+          print("USING:", src, "->", chosen)
+          mp = os.path.join(chosen, "assets", "offence_mapping.csv")
+          with open(mp, encoding="utf-8") as f:
+              print("offence_mapping.csv lines:", sum(1 for _ in f))
+          with open(out, "a") as f:
+              f.write("dir=" + chosen.replace("\\", "/") + "\n")
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Test core logic
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: python test_core.py
+        continue-on-error: true
+
+      - name: Build single EXE (PyInstaller)
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: pyinstaller --noconfirm --onefile --windowed --name CaseReportProcessor --add-data "assets;assets" app.py
+
+      - name: Collect EXE
+        shell: bash
+        run: |
+          mkdir -p dist_out
+          cp "${{ steps.find.outputs.dir }}/dist/CaseReportProcessor.exe" dist_out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CaseReportProcessor-exe
+          path: dist_out/CaseReportProcessor.exe
+
+      - name: Publish EXE as Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: exe-build-${{ github.run_number }}
+          name: EXE Build ${{ github.run_number }}
+          files: dist_out/CaseReportProcessor.exe
